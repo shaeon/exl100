@@ -19,8 +19,9 @@
 // todo en el dominio de clk):
 //   wr_reg   escritura en registro (E1=0,E2=1): puntero/dato
 //   wr_mem   escritura en VRAM     (E1=1,E2=0) por el acumulador que toque
-//   rd_mem   lanza una lectura de VRAM (E1=0,E2=0); el dato esta en rd_data
-//            tres clk despues y se mantiene hasta la siguiente lectura
+//   rd_mem   marca de lectura inicial (0128 en el EXL 100): la proxima rd_dat
+//            usa la direccion cargada; sin ella, una antes (como MAME)
+//   rd_dat   lectura de VRAM: el dato esta en rd_data dos clk despues
 //   rd_reg   lectura de registro: devuelve el estado (y mueve el puntero)
 //
 // VRAM: 2^VRAM_BITS bytes en BRAM de doble puerto (A: CPU, B: pantalla).
@@ -41,9 +42,10 @@ module tms3556 #(
     input  wire        wr_reg,
     input  wire        wr_mem,
     input  wire        rd_mem,
+    input  wire        rd_dat,
     input  wire        rd_reg,
     input  wire [7:0]  wdata,
-    output reg  [7:0]  rd_data,
+    output wire [7:0]  rd_data,
     output wire [7:0]  status,
 
     output reg         r,
@@ -96,20 +98,20 @@ always @(posedge clk) b_q <= vram[b_addr];
 // Interfaz CPU
 //----------------------------------------------------------------------------
 wire [15:0] rowcol = {row, col};
-wire        acceso_mem = rd_mem | wr_mem;
+reg         lec_ini;                  // 0128 leido: la proxima lectura no retrocede
+wire        ini = lec_ini | rd_mem;   // LVDP: 0128 y 0124 llegan en el mismo clk
+wire        acceso_mem = rd_dat | wr_mem;
+wire        atras = rd_dat && !ini;   // tras cargar un puntero, lee una antes
 // puntero que usa este acceso (3.5.1)
-wire        usa_xy = xy_load ? 1'b1 : p_load ? 1'b0 : (xy_es_lectura == rd_mem);
-wire [15:0] dir_acceso = xy_load ? rowcol : p_load ? bamp : (usa_xy ? acmpxy : acmp);
-wire [15:0] acmp_inc = ((p_load ? bamp : acmp) + 16'd1 == bamtf) ? bamp : (p_load ? bamp : acmp) + 16'd1;
-reg  [1:0]  rd_pend;
+wire        usa_xy = xy_load ? 1'b1 : p_load ? 1'b0 : (xy_es_lectura == rd_dat);
+wire [15:0] dir_acceso = xy_load ? (atras ? rowcol - 16'd1 : rowcol) :
+                         p_load  ? (atras ? bamp - 16'd1 : bamp) : (usa_xy ? acmpxy : acmp);
+wire [15:0] acmp_inc = (dir_acceso + 16'd1 == bamtf) ? bamp : dir_acceso + 16'd1;
+assign rd_data = a_q;
 
 
 always @(posedge clk) begin
     a_we <= 1'b0;
-    if (rd_pend != 2'd0) begin
-        rd_pend <= rd_pend - 2'd1;
-        if (rd_pend == 2'd1) rd_data <= a_q;
-    end
     if (!reset_n) begin
         ptr <= 8'h00; col <= 8'h00; row <= 8'h00;
         cm1 <= 8'h00; cm2 <= 8'h00; cm3 <= 8'h00; cm4 <= 8'h00;
@@ -117,29 +119,28 @@ always @(posedge clk) begin
         bagc0 <= 16'h0000; bagc1 <= 16'h0000; bagc2 <= 16'h0000; bagc3 <= 16'h0000;
         bamtf <= 16'hFFFF; acmpxy <= 16'h0000; acmp <= 16'h0000; acmt <= 16'h0000;
         xy_load <= 1'b0; p_load <= 1'b0; xy_es_lectura <= 1'b0;
-        st_overflow <= 1'b0; st_empty <= 1'b1; rd_pend <= 2'd0; rd_data <= 8'hFF;
+        st_overflow <= 1'b0; st_empty <= 1'b1; lec_ini <= 1'b0;
     end else begin
         if (acceso_mem) begin
             // acceso a memoria: resetea el puntero de registros (3.3)
             ptr <= 8'h00;
             a_addr <= dir_acceso[VRAM_BITS-1:0];
             if (wr_mem) begin a_we <= 1'b1; a_wdata <= wdata; end
-            else rd_pend <= 2'd3;
             // acumuladores (3.5.1)
             if (xy_load) begin
-                acmpxy <= rowcol + 16'd1;
+                acmpxy <= dir_acceso + 16'd1;
                 xy_load <= 1'b0;
-                xy_es_lectura <= rd_mem;
+                xy_es_lectura <= rd_dat;
                 if (p_load) begin acmp <= bamp; p_load <= 1'b0; end
             end else if (p_load) begin
                 acmp <= acmp_inc;
                 p_load <= 1'b0;
-                xy_es_lectura <= ~rd_mem;
+                xy_es_lectura <= ~rd_dat;
             end else if (usa_xy) begin
                 acmpxy <= acmpxy + 16'd1;
             end else begin
                 acmp <= acmp_inc;
-                if (rd_mem && (acmp + 16'd1 == acmt)) st_empty <= 1'b1;
+                if (rd_dat && (acmp + 16'd1 == acmt)) st_empty <= 1'b1;
             end
         end
         if (wr_reg) begin
@@ -168,6 +169,7 @@ always @(posedge clk) begin
             end
         end
         if (rd_reg) ptr[3:0] <= ptr[7:4];
+        if (rd_dat) lec_ini <= 1'b0; else if (rd_mem) lec_ini <= 1'b1;
         // CM4 lo cargan los bytes de cola en bitmap/mixto
         if (cm4_carga) cm4 <= cm4_nuevo;
     end

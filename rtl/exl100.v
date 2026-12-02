@@ -358,21 +358,30 @@ exl_ir_tx #(.CLK_HZ(CLK_HZ)) ir_j1 (.clk(clk), .reset_n(reset_n), .us_pulso(16'd
 
 //----------------------------------------------------------------------------
 // TMS3556 y pegamento del TAL004
-//   0124 rd  dato de la ultima lectura de VRAM      0125 rd  estado
-//   0128 rd  lanza una lectura de VRAM              0127 rd  (?) nada
+//   0124 rd  lectura de VRAM (y avanza el puntero)  0125 rd  estado
+//   0128 rd  la siguiente lectura es la primera     0127 rd  (?) nada
 //   012D wr  registro                               012E wr  VRAM
+// Como el driver exelv de MAME: 0128 solo marca que la proxima lectura de
+// 0124 empieza en la direccion cargada; sin esa marca empieza una antes. LVDP
+// (D7) es 0128 + 0124. Musical (Paralleles) lee 0124 en bucle tras la rutina
+// F92F de la ROM para recorrer su propio programa en la VRAM.
+// El 7020 toma el dato de 0124 en el cen que acaba el acceso: la lectura se
+// lanza en cuanto aparece la direccion (vdp_rd_dat) y llega en 2 clk.
 //----------------------------------------------------------------------------
 wire [7:0] vdp_rd, vdp_st;
-reg  vdp_wr_reg, vdp_wr_mem, vdp_rd_mem, vdp_rd_reg;
+reg  vdp_wr_reg, vdp_wr_mem, vdp_rd_mem, vdp_rd_reg, vdp_dat_hecho;
+wire vdp_rd_dat = rd20 && (a20 == 16'h0124) && !vdp_dat_hecho;
 always @(posedge clk) begin
     vdp_wr_reg <= cen_cpu && wr20 && (a20 == 16'h012D);
     vdp_wr_mem <= cen_cpu && wr20 && (a20 == 16'h012E);
     vdp_rd_mem <= cen_cpu && rd20 && (a20 == 16'h0128);
     vdp_rd_reg <= cen_cpu && rd20 && (a20 == 16'h0125);
+    if (!reset_n || cen_cpu) vdp_dat_hecho <= 1'b0;
+    else if (vdp_rd_dat) vdp_dat_hecho <= 1'b1;
 end
 tms3556 #(.VRAM_BITS(15)) vdp (
     .clk(clk), .cen_pix(cen_pix), .reset_n(reset_n),
-    .wr_reg(vdp_wr_reg), .wr_mem(vdp_wr_mem), .rd_mem(vdp_rd_mem), .rd_reg(vdp_rd_reg), .wdata(do20),
+    .wr_reg(vdp_wr_reg), .wr_mem(vdp_wr_mem), .rd_mem(vdp_rd_mem), .rd_dat(vdp_rd_dat), .rd_reg(vdp_rd_reg), .wdata(do20),
     .rd_data(vdp_rd), .status(vdp_st),
     .r(r), .g(g), .b(b), .hsync_n(hsync_n), .vsync_n(vsync_n), .hblank(hblank), .vblank(vblank), .disp_en(disp_en));
 
